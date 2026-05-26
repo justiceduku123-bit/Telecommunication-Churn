@@ -1,0 +1,329 @@
+# =============================================================================
+# Logistic Regression – Influential Observation Diagnostics
+# Dataset: Telco Customer Churn (WA_Fn-UseC_-Telco-Customer-Churn.csv)
+#
+# Diagnostics covered:
+#   1. Leverage (Hat Values)
+#   2. Standardised Pearson Residuals
+#   3. Deviance Residuals
+#   4. Cook's Distance
+#   5. DFFITS
+#   6. DFBETA / DFBETAS
+#
+# Output: Console summary table + a multi-panel diagnostic plot (PNG)
+# =============================================================================
+
+# ── 0. Install / load packages ------------------------------------------------
+required_pkgs <- c("tidyverse", "broom", "car", "ggplot2", "patchwork", "scales")
+
+installed <- rownames(installed.packages())
+to_install <- setdiff(required_pkgs, installed)
+if (length(to_install) > 0) {
+  message("Installing missing packages: ", paste(to_install, collapse = ", "))
+  install.packages(to_install, repos = "https://cloud.r-project.org")
+}
+
+library(tidyverse)
+library(broom)
+library(car)
+library(ggplot2)
+library(patchwork)
+library(scales)
+library(vroom)
+# ── 1. Load & preprocess data -------------------------------------------------
+# Update this path to wherever the CSV is saved on your machine
+data_path <-  read_csv("C:/Users/DELL/Downloads/WA_Fn-UseC_-Telco-Customer-Churn.csv")
+
+df <- read_csv(data_path, show_col_types = FALSE) %>%
+  mutate(
+    TotalCharges = as.numeric(TotalCharges),
+    Churn        = if_else(Churn == "Yes", 1L, 0L)
+  ) %>%
+  drop_na(TotalCharges)
+
+# Collapse "No internet service" / "No phone service" into "No" before encoding
+internet_cols <- c("OnlineSecurity", "OnlineBackup", "DeviceProtection",
+                   "TechSupport", "StreamingTV", "StreamingMovies")
+
+df <- df %>%
+  mutate(across(all_of(internet_cols),
+                ~ if_else(. == "No internet service", "No", .)),
+         MultipleLines = if_else(MultipleLines == "No phone service",
+                                 "No", MultipleLines)) %>%
+  mutate(
+    # Binary → 0 / 1
+    across(all_of(c(internet_cols, "MultipleLines", "Partner",
+                    "Dependents", "PhoneService", "PaperlessBilling")),
+           ~ if_else(. == "Yes", 1L, 0L)),
+    gender          = if_else(gender == "Male", 1L, 0L),
+    # Ordinal encoding
+    Contract        = case_when(Contract == "Month-to-month" ~ 0L,
+                                Contract == "One year"       ~ 1L,
+                                Contract == "Two year"       ~ 2L),
+    InternetService = case_when(InternetService == "No"          ~ 0L,
+                                InternetService == "DSL"         ~ 1L,
+                                InternetService == "Fiber optic" ~ 2L)
+  )
+
+message(sprintf("Data loaded: %d rows, %d columns", nrow(df), ncol(df)))
+
+# ── 2. Fit logistic regression model ------------------------------------------
+predictors <- c("SeniorCitizen", "tenure", "MonthlyCharges", "TotalCharges",
+                "Contract", "InternetService", "MultipleLines",
+                "OnlineSecurity", "OnlineBackup", "DeviceProtection",
+                "TechSupport", "StreamingTV", "StreamingMovies",
+                "PaperlessBilling")
+
+formula_str <- paste("Churn ~", paste(predictors, collapse = " + "))
+model <- glm(as.formula(formula_str),
+             data   = df,
+             family = binomial(link = "logit"))
+
+message("Model fitted. Summary:")
+print(summary(model))
+
+# ── 3. Extract core diagnostics -----------------------------------------------
+n <- nrow(df)
+p <- length(predictors)          # number of predictors (excl. intercept)
+k <- p + 1                       # total params incl. intercept
+
+# --- Hat values (leverage) ---
+h       <- hatvalues(model)
+
+# --- Residuals ---
+resid_pearson   <- residuals(model, type = "pearson")
+resid_deviance  <- residuals(model, type = "deviance")
+resid_std_pear  <- rstandard(model, type = "pearson")   # standardised Pearson
+resid_std_dev   <- rstandard(model, type = "deviance")  # standardised deviance
+
+# --- Cook's Distance ---
+cooks <- cooks.distance(model)
+
+# --- DFFITS ---
+dffit <- dffits(model)
+
+# --- DFBETAS (one column per coefficient) ---
+dfb <- dfbetas(model)   # n × k matrix
+
+# Max |DFBETA| per observation (across all coefficients)
+dfb_max <- apply(abs(dfb), 1, max)
+
+# ── 4. Thresholds -------------------------------------------------------------
+thresh_leverage  <- 2 * k / n
+thresh_cooks     <- 4 / n
+thresh_dffits    <- 2 * sqrt(k / n)
+thresh_dfbeta    <- 2 / sqrt(n)
+thresh_std_resid <- 2          # |standardised residual| > 2
+
+cat("\n", strrep("=", 64), "\n")
+cat("  DIAGNOSTIC THRESHOLDS\n")
+cat(strrep("=", 64), "\n")
+cat(sprintf("  n = %d   p (predictors) = %d   k (params incl. intercept) = %d\n\n", n, p, k))
+cat(sprintf("  Leverage      > %.5f   [2k/n]\n",      thresh_leverage))
+cat(sprintf("  Cook's D      > %.5f   [4/n]\n",       thresh_cooks))
+cat(sprintf("  |DFFITS|      > %.5f   [2√(k/n)]\n",  thresh_dffits))
+cat(sprintf("  |DFBETA| max  > %.5f   [2/√n]\n",     thresh_dfbeta))
+cat(sprintf("  |Std. Resid.| > %.1f\n",              thresh_std_resid))
+cat(strrep("=", 64), "\n\n")
+
+# ── 5. Flag influential observations -----------------------------------------
+flag_leverage  <- which(h       > thresh_leverage)
+flag_cooks     <- which(cooks   > thresh_cooks)
+flag_dffits    <- which(abs(dffit)  > thresh_dffits)
+flag_dfbeta    <- which(dfb_max > thresh_dfbeta)
+flag_std_resid <- which(abs(resid_std_pear) > thresh_std_resid)
+
+all_flagged <- c(flag_leverage, flag_cooks, flag_dffits,
+                 flag_dfbeta, flag_std_resid)
+multi_flagged <- as.integer(names(which(table(all_flagged) >= 2)))
+
+cat(strrep("=", 64), "\n")
+cat("  FLAGGED OBSERVATIONS\n")
+cat(strrep("=", 64), "\n")
+cat(sprintf("  High leverage           : %4d  (%.1f%%)\n",
+            length(flag_leverage),  100*length(flag_leverage)/n))
+cat(sprintf("  High Cook's D           : %4d  (%.1f%%)\n",
+            length(flag_cooks),     100*length(flag_cooks)/n))
+cat(sprintf("  High |DFFITS|           : %4d  (%.1f%%)\n",
+            length(flag_dffits),    100*length(flag_dffits)/n))
+cat(sprintf("  High |DFBETA| (max)     : %4d  (%.1f%%)\n",
+            length(flag_dfbeta),    100*length(flag_dfbeta)/n))
+cat(sprintf("  High |Std. Pearson res| : %4d  (%.1f%%)\n",
+            length(flag_std_resid), 100*length(flag_std_resid)/n))
+cat(sprintf("\n  Flagged by >= 2 criteria: %4d  (%.1f%%)\n",
+            length(multi_flagged),  100*length(multi_flagged)/n))
+cat(strrep("=", 64), "\n\n")
+
+# ── 6. Build diagnostics data frame ------------------------------------------
+diag_df <- tibble(
+  obs            = seq_len(n),
+  leverage       = h,
+  pearson_resid  = resid_pearson,
+  deviance_resid = resid_deviance,
+  std_pearson    = resid_std_pear,
+  std_deviance   = resid_std_dev,
+  cooks_d        = cooks,
+  dffits         = dffit,
+  dfbeta_max     = dfb_max,
+  flagged_lev    = h       > thresh_leverage,
+  flagged_cooks  = cooks   > thresh_cooks,
+  flagged_dffits = abs(dffit)  > thresh_dffits,
+  flagged_dfbeta = dfb_max > thresh_dfbeta,
+  flagged_sresid = abs(resid_std_pear) > thresh_std_resid
+)
+
+# Top 10 most influential by Cook's D
+cat("Top 10 observations by Cook's Distance:\n")
+diag_df %>%
+  arrange(desc(cooks_d)) %>%
+  slice_head(n = 10) %>%
+  select(obs, leverage, std_pearson, cooks_d, dffits, dfbeta_max) %>%
+  mutate(across(where(is.numeric), ~ round(., 5))) %>%
+  print(n = 10)
+
+# ── 7. Diagnostic plots -------------------------------------------------------
+BLUE <- "#2C7BB6"; RED <- "#D7191C"
+
+flag_color <- function(flag_vec) if_else(flag_vec, RED, BLUE)
+
+# Helper: add threshold line with label
+hline_thresh <- function(yval, label) {
+  list(
+    geom_hline(yintercept = yval,  linetype = "dashed", colour = RED, linewidth = 0.8),
+    geom_hline(yintercept = -yval, linetype = "dashed", colour = RED, linewidth = 0.8,
+               data = NULL)  # will be silently ignored if only positive threshold needed
+  )
+}
+hline_thresh
+base_theme <- theme_minimal(base_size = 10) +
+  theme(panel.grid.minor = element_blank(),
+        plot.title = element_text(face = "bold", size = 10))
+
+# (a) Leverage
+p1 <- ggplot(diag_df, aes(obs, leverage, colour = flagged_lev)) +
+  geom_point(size = 0.8, alpha = 0.6) +
+  geom_hline(yintercept = thresh_leverage, linetype = "dashed",
+             colour = RED, linewidth = 0.8) +
+  scale_colour_manual(values = c("FALSE" = BLUE, "TRUE" = RED), guide = "none") +
+  labs(title = "(a) Leverage (Hat Values)",
+       x = "Observation Index", y = expression(h[ii])) +
+  base_theme
+
+# (b) Standardised Pearson Residuals
+p2 <- ggplot(diag_df, aes(obs, std_pearson, colour = flagged_sresid)) +
+  geom_point(size = 0.8, alpha = 0.6) +
+  geom_hline(yintercept =  thresh_std_resid, linetype = "dashed",
+             colour = RED, linewidth = 0.8) +
+  geom_hline(yintercept = -thresh_std_resid, linetype = "dashed",
+             colour = RED, linewidth = 0.8) +
+  scale_colour_manual(values = c("FALSE" = BLUE, "TRUE" = RED), guide = "none") +
+  labs(title = "(b) Standardised Pearson Residuals",
+       x = "Observation Index", y = "Std. Pearson Residual") +
+  base_theme
+p1
+# (c) Cook's Distance
+top5_idx <- diag_df %>% arrange(desc(cooks_d)) %>% slice_head(n = 5)
+p2
+p3 <- ggplot(diag_df, aes(obs, cooks_d, colour = flagged_cooks)) +
+  geom_point(size = 0.8, alpha = 0.6) +
+  geom_hline(yintercept = thresh_cooks, linetype = "dashed",
+             colour = RED, linewidth = 0.8) +
+  geom_text(data = top5_idx, aes(label = obs),
+            size = 2.5, vjust = -0.6, colour = "black") +
+  scale_colour_manual(values = c("FALSE" = BLUE, "TRUE" = RED), guide = "none") +
+  labs(title = "(c) Cook's Distance",
+       x = "Observation Index", y = "Cook's D") +
+  base_theme
+p3
+# (d) DFFITS
+p4 <- ggplot(diag_df, aes(obs, dffits, colour = flagged_dffits)) +
+  geom_point(size = 0.8, alpha = 0.6) +
+  geom_hline(yintercept =  thresh_dffits, linetype = "dashed",
+             colour = RED, linewidth = 0.8) +
+  geom_hline(yintercept = -thresh_dffits, linetype = "dashed",
+             colour = RED, linewidth = 0.8) +
+  scale_colour_manual(values = c("FALSE" = BLUE, "TRUE" = RED), guide = "none") +
+  labs(title = "(d) DFFITS",
+       x = "Observation Index", y = "DFFITS") +
+  base_theme
+p4
+# (e) Leverage vs Cook's D bubble plot
+p5 <- ggplot(diag_df, aes(leverage, cooks_d,
+                           size  = abs(std_pearson),
+                           colour = abs(std_pearson))) +
+  geom_point(alpha = 0.5) +
+  geom_vline(xintercept = thresh_leverage, linetype = "dashed",
+             colour = "navy", linewidth = 0.8) +
+  geom_hline(yintercept = thresh_cooks,   linetype = "dashed",
+             colour = "firebrick", linewidth = 0.8) +
+  scale_colour_distiller(palette = "RdYlBu", direction = -1,
+                         name = "|Std.\nPearson\nResid.|") +
+  scale_size_continuous(range = c(0.5, 4), guide = "none") +
+  labs(title = "(e) Leverage vs Cook's D\n(size & colour = |std. residual|)",
+       x = expression(h[ii]), y = "Cook's D") +
+  base_theme
+p5
+# (f) Summary bar chart
+summary_df <- tibble(
+  Criterion = factor(c("High\nLeverage", "Cook's D", "DFFITS",
+                        "DFBETA\n(max)", "Std.\nResidual", "\u22652 criteria"),
+                     levels = c("High\nLeverage", "Cook's D", "DFFITS",
+                                "DFBETA\n(max)", "Std.\nResidual", "\u22652 criteria")),
+  Count = c(length(flag_leverage), length(flag_cooks), length(flag_dffits),
+            length(flag_dfbeta),   length(flag_std_resid), length(multi_flagged))
+)
+
+p6 <- ggplot(summary_df, aes(Criterion, Count, fill = Criterion)) +
+  geom_col(width = 0.6, show.legend = FALSE) +
+  geom_text(aes(label = Count), vjust = -0.4, size = 3.2, fontface = "bold") +
+  scale_fill_manual(values = c(rep(RED, 5), "#8B0000")) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(title = "(f) Flagged Observations per Criterion",
+       x = NULL, y = "Count") +
+  base_theme
+
+# Combine with patchwork
+combined <- (p1 | p2) / (p3 | p4) / (p5 | p6) +
+  plot_annotation(
+    title    = "Logistic Regression – Influential Observation Diagnostics",
+    subtitle = "Telco Customer Churn Dataset",
+    theme    = theme(
+      plot.title    = element_text(face = "bold", size = 13),
+      plot.subtitle = element_text(size = 10, colour = "grey40")
+    )
+  )
+
+# Save plot
+plot_path <- "telco_churn_diagnostics.png"
+ggsave(plot_path, combined, width = 14, height = 12, dpi = 150, bg = "white")
+message(sprintf("\nDiagnostic plot saved to: %s", plot_path))
+
+# ── 8. Export flagged observations to CSV ------------------------------------
+flagged_obs <- diag_df %>%
+  filter(flagged_lev | flagged_cooks | flagged_dffits |
+         flagged_dfbeta | flagged_sresid) %>%
+  arrange(desc(cooks_d))
+
+write_csv(flagged_obs, "telco_flagged_observations.csv")
+message(sprintf("Flagged observations saved to: telco_flagged_observations.csv (%d rows)",
+                nrow(flagged_obs)))
+
+# ── 9. Optional: DFBETAS plot for each coefficient ---------------------------
+# Uncomment to generate individual DFBETAS plots per predictor
+#
+# dfb_df <- as_tibble(dfb) %>%
+#   mutate(obs = seq_len(n)) %>%
+#   pivot_longer(-obs, names_to = "coef", values_to = "dfbeta")
+#
+# p_dfb <- ggplot(dfb_df, aes(obs, dfbeta)) +
+#   geom_point(size = 0.5, alpha = 0.4, colour = BLUE) +
+#   geom_hline(yintercept =  thresh_dfbeta, linetype = "dashed", colour = RED) +
+#   geom_hline(yintercept = -thresh_dfbeta, linetype = "dashed", colour = RED) +
+#   facet_wrap(~ coef, scales = "free_y", ncol = 3) +
+#   labs(title = "DFBETAS per Coefficient",
+#        x = "Observation Index", y = "DFBETA") +
+#   theme_minimal(base_size = 8)
+#
+# ggsave("telco_dfbetas.png", p_dfb, width = 14, height = 10, dpi = 150, bg = "white")
+
+message("\nAll diagnostics complete.")
